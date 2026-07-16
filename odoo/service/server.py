@@ -58,11 +58,13 @@ except ImportError:
     setproctitle = lambda x: None
 
 import odoo
-from odoo.modules import get_modules
+from odoo.modules import get_modules, load_openerp_module
+from odoo.modules.module import expand_dependents, module_from_path, unload_openerp_module
 from odoo.modules.registry import Registry
 from odoo.release import nt_service_name
 from odoo.tools import config
 from odoo.tools import stripped_sys_argv, dumpstacks, log_ormcache_stats
+from odoo.tools.func import lazy_property
 
 _logger = logging.getLogger(__name__)
 
@@ -289,6 +291,12 @@ class ThreadedWSGIServerReloadable(LoggingBaseWSGIServerMixIn, werkzeug.serving.
 # FileSystem Watcher for autoreload and cache invalidation
 #----------------------------------------------------------
 class FSWatcherBase(object):
+    def __init__(self):
+        self.hot_reload_enabled = 'hot' in config['dev_mode']
+        self._hot_pending = set()
+        self._hot_timer = None
+        self._hot_lock = threading.Lock()
+
     def handle_file(self, path):
         if path.endswith('.py') and not os.path.basename(path).startswith('.~'):
             try:
@@ -300,13 +308,34 @@ class FSWatcherBase(object):
                 _logger.error('autoreload: python code change detected, SyntaxError in %s', path)
             else:
                 if not getattr(odoo, 'phoenix', False):
+                    if self.hot_reload_enabled:
+                        self.schedule_hot_reload(path)
+                        return
                     _logger.info('autoreload: python code updated, autoreload activated')
                     restart()
                     return True
 
+    def schedule_hot_reload(self, path):
+        # debounce: editors often emit several events per save
+        with self._hot_lock:
+            self._hot_pending.add(path)
+            if self._hot_timer:
+                self._hot_timer.cancel()
+            self._hot_timer = threading.Timer(0.5, self._flush_hot_reload)
+            self._hot_timer.daemon = True
+            self._hot_timer.start()
+
+    def _flush_hot_reload(self):
+        with self._hot_lock:
+            pending, self._hot_pending = self._hot_pending, set()
+            self._hot_timer = None
+        if pending and not getattr(odoo, 'phoenix', False):
+            hot_reload(pending)
+
 
 class FSWatcherWatchdog(FSWatcherBase):
     def __init__(self):
+        super().__init__()
         self.observer = Observer()
         for path in odoo.addons.__path__:
             _logger.info('Watching addons folder %s', path)
@@ -329,6 +358,7 @@ class FSWatcherWatchdog(FSWatcherBase):
 
 class FSWatcherInotify(FSWatcherBase):
     def __init__(self):
+        super().__init__()
         self.started = False
         # ignore warnings from inotify in case we have duplicate addons paths.
         inotify.adapters._LOGGER.setLevel(logging.ERROR)
@@ -1505,7 +1535,12 @@ def start(preload=None, stop=False):
         server = ThreadedServer(odoo.http.root)
 
     watcher = None
-    if 'reload' in config['dev_mode'] and not odoo.evented:
+    if {'reload', 'hot'} & set(config['dev_mode']) and not odoo.evented:
+        if 'hot' in config['dev_mode']:
+            if config['workers']:
+                _logger.warning("hot reload only reloads code in the process running "
+                                "the watcher; prefork workers keep running stale code")
+            _logger.info('hot reload enabled: python addon changes are reloaded in-process')
         if inotify:
             watcher = FSWatcherInotify()
             watcher.start()
@@ -1537,3 +1572,37 @@ def restart():
         threading.Thread(target=_reexec).start()
     else:
         os.kill(server.pid, signal.SIGHUP)
+
+def hot_reload(changed_paths):
+    """ Re-import the addons owning ``changed_paths`` (and the imported addons
+    depending on them) in-process, then discard all registries so they are
+    rebuilt from the fresh classes on the next request. Falls back to a full
+    restart if the reload fails.
+    """
+    changed = {module_from_path(path) for path in changed_paths} - {None}
+    if not changed:
+        _logger.info('hot reload: python code updated outside any addon, full restart')
+        restart()
+        return
+    to_reload = expand_dependents(changed)
+    if not to_reload:
+        _logger.info('hot reload: %s not imported by this process, nothing to reload',
+                     ', '.join(sorted(changed)))
+        return
+    with Registry._lock:
+        try:
+            # purge dependents first, re-import dependencies first, so that
+            # cross-addon imports resolve to the freshly imported modules
+            for module in reversed(to_reload):
+                unload_openerp_module(module)
+            for module in to_reload:
+                load_openerp_module(module)
+        except Exception:
+            _logger.exception('hot reload of %s failed, falling back to full restart',
+                              ', '.join(to_reload))
+            restart()
+            return
+        Registry.delete_all()
+        lazy_property.reset_all(odoo.http.root)
+    _logger.info('hot reload done: %s. Field, XML and data changes still require '
+                 'a module upgrade (-u)', ', '.join(to_reload))

@@ -434,6 +434,60 @@ def load_openerp_module(module_name):
         _logger.critical("Couldn't load module %s", module_name)
         raise
 
+def module_from_path(path):
+    """ Return the name of the addon owning ``path``, or ``None`` if the file
+    is not part of any module found in the addons paths.
+    """
+    path = os.path.normcase(os.path.abspath(path))
+    for addons_dir in odoo.addons.__path__:
+        addons_dir = os.path.normcase(os.path.abspath(addons_dir))
+        if path.startswith(addons_dir + os.sep):
+            module_name = path[len(addons_dir) + 1:].split(os.sep, 1)[0]
+            if module_manifest(opj(addons_dir, module_name)):
+                return module_name
+    return None
+
+def unload_openerp_module(module_name):
+    """ Purge the Python state of a loaded addon so that a subsequent
+    load_openerp_module() re-imports its code from disk.
+    """
+    from odoo.http import Controller
+    from odoo.models import MetaModel
+
+    qualname = f'odoo.addons.{module_name}'
+    prefix = qualname + '.'
+    for name in [name for name in sys.modules if name == qualname or name.startswith(prefix)]:
+        del sys.modules[name]
+    MetaModel.module_to_models.pop(module_name, None)
+    Controller.children_classes.pop(module_name, None)
+    _get_manifest_cached.cache_clear()
+
+def expand_dependents(module_names):
+    """ Return the closure of ``module_names`` with every addon currently
+    imported by this process that transitively depends on them, in
+    topological order (dependencies first). Modules that are not imported
+    are left out, as they have no Python state to reload.
+    """
+    prefix = 'odoo.addons.'
+    imported = {
+        name[len(prefix):]
+        for name in sys.modules
+        if name.startswith(prefix) and '.' not in name[len(prefix):]
+    }
+    depends = {
+        module: set(get_manifest(module).get('depends', ())) & imported
+        for module in imported
+    }
+    closure = set(module_names) & imported
+    frontier = list(closure)
+    while frontier:
+        module = frontier.pop()
+        for other, other_depends in depends.items():
+            if module in other_depends and other not in closure:
+                closure.add(other)
+                frontier.append(other)
+    return tools.topological_sort({module: depends[module] & closure for module in closure})
+
 def get_modules():
     """Returns the list of module names
     """

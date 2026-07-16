@@ -306,7 +306,10 @@ class configmanager(object):
         group = optparse.OptionGroup(parser, "Advanced options")
         group.add_option('--dev', dest='dev_mode', type="string",
                          help="Enable developer mode. Param: List of options separated by comma. "
-                              "Options : all, reload, qweb, xml")
+                              "Options : all, reload, hot, qweb, xml. "
+                              "'hot' reloads python addon changes in-process without restarting "
+                              "the server (threaded server only, code-only: field, XML and data "
+                              "changes still require a module upgrade)")
         group.add_option('--shell-interface', dest='shell_interface', type="string",
                          help="Specify a preferred REPL to use in shell mode. Supported REPLs are: "
                               "[ipython|ptpython|bpython|python]")

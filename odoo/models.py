@@ -1539,7 +1539,7 @@ class BaseModel(metaclass=MetaModel):
         return self._rec_name or 'id'
 
     @api.model
-    def user_has_groups(self, groups):
+    def user_has_groups(self, groups:str):
         """Return true if the user is member of at least one of the groups in
         ``groups``, and is not a member of any of the groups in ``groups``
         preceded by ``!``. Typically used to resolve ``groups`` attribute in
